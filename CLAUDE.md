@@ -28,7 +28,7 @@ curl http://localhost:5080/players/1/balance     # verificación rápida
 
 - `Program.cs`: registro de DI y todos los endpoints, salvo el webhook. `Database` y `AntiFraudClient` son singletons; los servicios son scoped.
 - `Data/Database.cs`: fábrica de conexiones (`OpenAsync` abre una `SqliteConnection` nueva por llamada) más el esquema y el seed (3 jugadores con unos 30.000 movimientos cada uno, y 3 proveedores; `ProviderId = 1` es **PagoRapido**). Usa WAL y `Default Timeout=10` (busy timeout) en el connection string.
-- `Services/WalletService.cs`: saldo, acreditación (`CreditAsync`) y retiro.
+- `Services/WalletService.cs`: saldo y retiro. No tiene un método genérico de acreditación: los depósitos se acreditan solo por `PaymentEventService`, que registra el evento y el movimiento y suma el saldo en una transacción idempotente.
 - `Services/ReportService.cs`: movimientos por rango de fechas, que usa el backoffice.
 - `Webhooks/PaymentsWebhook.cs`: el `PaymentEvent` y `MapPaymentsWebhook()`, una extensión de `WebApplication` que se llama desde `Program.cs`. Valida la entrada y delega en `Services/PaymentEventService.cs`, que registra el evento en `PaymentEvents` y acredita los `approved` en una sola transacción.
 - `tools/ProviderSimulator`: una app de consola independiente que habla con la API por HTTP.
@@ -47,7 +47,6 @@ curl http://localhost:5080/players/1/balance     # verificación rápida
 - **El webhook tiene que ser idempotente y seguro ante concurrencia.** El proveedor reenvía el mismo `eventId` varias veces, incluso en paralelo, si no recibe 2xx en menos de 2 segundos. La deduplicación tiene que garantizarla la base (constraint `UNIQUE` más inserción atómica en la misma transacción que el crédito). Un `SELECT` previo "¿ya existe?" o un lock en memoria no alcanzan: hay una condición de carrera, o no sobrevive a varias instancias. Un evento duplicado o `rejected` responde 2xx sin acreditar.
 - Validar la entrada del webhook: `status` desconocido, monto <= 0, jugador inexistente. Un error de validación no se debe "tragar" con un 2xx que oculte el problema, salvo que el contrato lo indique.
 - El código existente **no es una referencia de buenas prácticas** y tiene problemas conocidos. No lo copies ni lo reutilices sin revisarlo. En particular:
-  - `WalletService.CreditAsync` no usa transacción y se traga las excepciones (`catch {}`).
   - `WithdrawAsync` hace leer-modificar-escribir sin atomicidad.
   - Hay un `.Result` bloqueante en el endpoint de saldo.
   - Hay un N+1 en `ReportService`.
