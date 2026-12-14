@@ -58,6 +58,9 @@ public sealed class WalletService
     {
         await using var connection = await _db.OpenAsync();
 
+        // Chequeo previo para no consultar al antifraude por un retiro que ya sabemos que no procede.
+        // NO es la garantía de saldo suficiente: mientras esperamos al antifraude el saldo puede
+        // cambiar (otros retiros, depósitos del webhook). La garantía es el UPDATE condicional de abajo.
         var balance = await connection.ExecuteScalarAsync<long?>(
             "SELECT BalanceCents FROM Players WHERE Id = @playerId;",
             new { playerId });
@@ -70,11 +73,20 @@ public sealed class WalletService
 
         await _antiFraud.CheckWithdrawalAsync(playerId, amountCents);
 
-        var newBalance = balance.Value - amountCents;
+        // Descuento atómico y condicional: la base resta sobre el saldo vigente (no sobre el que
+        // leímos antes) y solo si alcanza. Si otro retiro ya lo consumió, no se actualiza ninguna
+        // fila y RETURNING no devuelve nada. Los jugadores no se borran, así que sin fila es
+        // saldo insuficiente.
+        var newBalance = await connection.ExecuteScalarAsync<long?>("""
+            UPDATE Players
+            SET BalanceCents = BalanceCents - @amountCents
+            WHERE Id = @playerId AND BalanceCents >= @amountCents
+            RETURNING BalanceCents;
+            """,
+            new { playerId, amountCents });
 
-        await connection.ExecuteAsync(
-            "UPDATE Players SET BalanceCents = @newBalance WHERE Id = @playerId;",
-            new { playerId, newBalance });
+        if (newBalance is null)
+            return new WithdrawResult(WithdrawStatus.InsufficientFunds);
 
         await connection.ExecuteAsync("""
             INSERT INTO Movements (PlayerId, ProviderId, Type, AmountCents, ExternalReference, CreatedAt)
