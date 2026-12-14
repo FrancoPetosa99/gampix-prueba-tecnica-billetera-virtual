@@ -19,40 +19,29 @@ public sealed class ReportService
     {
         await using var connection = await _db.OpenAsync();
 
+        // Una sola consulta: el nombre del proveedor sale del LEFT JOIN (NULL si el movimiento no
+        // tiene proveedor, por ejemplo un retiro), en lugar de una consulta a Providers por movimiento.
         var movements = await connection.QueryAsync<MovementRow>("""
-            SELECT Id, ProviderId, Type, AmountCents, CreatedAt
-            FROM Movements
-            WHERE PlayerId = @playerId
-              AND CreatedAt BETWEEN @from AND @to
-            ORDER BY CreatedAt DESC;
+            SELECT m.Id, m.Type, m.AmountCents, p.Name AS Provider, m.CreatedAt
+            FROM Movements m
+            LEFT JOIN Providers p ON p.Id = m.ProviderId
+            WHERE m.PlayerId = @playerId
+              AND m.CreatedAt BETWEEN @from AND @to
+            ORDER BY m.CreatedAt DESC;
             """,
             new { playerId, from = from.ToString("o"), to = to.ToString("o") });
 
-        var result = new List<MovementDto>();
-
-        foreach (var movement in movements)
-        {
-            string? providerName = null;
-
-            if (movement.ProviderId is not null)
-            {
-                providerName = await connection.ExecuteScalarAsync<string>(
-                    "SELECT Name FROM Providers WHERE Id = @id;",
-                    new { id = movement.ProviderId });
-            }
-
-            result.Add(new MovementDto(movement.Id, movement.Type, movement.AmountCents, providerName, movement.CreatedAt));
-        }
-
-        return result;
+        return movements
+            .Select(m => new MovementDto(m.Id, m.Type, m.AmountCents, m.Provider, m.CreatedAt))
+            .ToList();
     }
 
     private sealed class MovementRow
     {
         public long Id { get; init; }
-        public long? ProviderId { get; init; }
         public string Type { get; init; } = "";
         public long AmountCents { get; init; }
+        public string? Provider { get; init; }
         public string CreatedAt { get; init; } = "";
     }
 }
