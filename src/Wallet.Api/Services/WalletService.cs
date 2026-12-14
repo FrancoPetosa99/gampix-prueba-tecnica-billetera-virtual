@@ -1,21 +1,26 @@
 using Dapper;
+using Microsoft.Extensions.Options;
 using Wallet.Api.Data;
 
 namespace Wallet.Api.Services;
 
-public enum WithdrawStatus { Ok, PlayerNotFound, InsufficientFunds }
+public enum WithdrawStatus { Ok, PlayerNotFound, InsufficientFunds, RejectedByAntiFraud, AntiFraudUnavailable }
 
 public sealed record WithdrawResult(WithdrawStatus Status, long? NewBalanceCents = null);
 
 public sealed class WalletService
 {
     private readonly Database _db;
-    private readonly AntiFraudClient _antiFraud;
+    private readonly IAntiFraudClient _antiFraud;
+    private readonly TimeSpan _antiFraudTimeout;
+    private readonly ILogger<WalletService> _logger;
 
-    public WalletService(Database db, AntiFraudClient antiFraud)
+    public WalletService(Database db, IAntiFraudClient antiFraud, IOptions<AntiFraudOptions> antiFraudOptions, ILogger<WalletService> logger)
     {
         _db = db;
         _antiFraud = antiFraud;
+        _antiFraudTimeout = TimeSpan.FromMilliseconds(antiFraudOptions.Value.TimeoutMs);
+        _logger = logger;
     }
 
     public async Task<long?> GetBalanceAsync(long playerId)
@@ -71,7 +76,10 @@ public sealed class WalletService
         if (balance < amountCents)
             return new WithdrawResult(WithdrawStatus.InsufficientFunds);
 
-        await _antiFraud.CheckWithdrawalAsync(playerId, amountCents);
+        // Se consulta antes de tocar el saldo: si no aprueba explícitamente, no se mueve nada.
+        var antiFraud = await CheckAntiFraudAsync(playerId, amountCents);
+        if (antiFraud != WithdrawStatus.Ok)
+            return new WithdrawResult(antiFraud);
 
         // El descuento y el movimiento van en la misma transacción: o quedan los dos, o ninguno
         // (si algo falla, el await using hace rollback al salir sin CommitAsync). Se abre después
@@ -104,5 +112,39 @@ public sealed class WalletService
         await tx.CommitAsync();
 
         return new WithdrawResult(WithdrawStatus.Ok, newBalance);
+    }
+
+    /// <summary>
+    /// Consulta al antifraude con política fail-closed: el retiro solo sigue si el servicio
+    /// responde <see cref="AntiFraudDecision.Approved"/> dentro del timeout. Si rechaza, tarda
+    /// demasiado o falla, el retiro no se paga.
+    /// </summary>
+    private async Task<WithdrawStatus> CheckAntiFraudAsync(long playerId, long amountCents)
+    {
+        using var timeout = new CancellationTokenSource(_antiFraudTimeout);
+        try
+        {
+            // WaitAsync corta la espera aunque el cliente ignore el token y no termine nunca.
+            var decision = await _antiFraud
+                .CheckWithdrawalAsync(playerId, amountCents, timeout.Token)
+                .WaitAsync(timeout.Token);
+
+            if (decision == AntiFraudDecision.Approved)
+                return WithdrawStatus.Ok;
+
+            _logger.LogWarning("Retiro rechazado por el antifraude: jugador {PlayerId}, {AmountCents} centavos.", playerId, amountCents);
+            return WithdrawStatus.RejectedByAntiFraud;
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            _logger.LogError("El antifraude no respondió en {TimeoutMs} ms: se rechaza el retiro del jugador {PlayerId}.",
+                _antiFraudTimeout.TotalMilliseconds, playerId);
+            return WithdrawStatus.AntiFraudUnavailable;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Falló la consulta al antifraude: se rechaza el retiro del jugador {PlayerId}.", playerId);
+            return WithdrawStatus.AntiFraudUnavailable;
+        }
     }
 }

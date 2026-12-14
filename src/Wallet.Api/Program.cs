@@ -5,7 +5,11 @@ using Wallet.Api.Webhooks;
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddSingleton<Database>();
-builder.Services.AddSingleton<AntiFraudClient>();
+builder.Services.AddSingleton<IAntiFraudClient, AntiFraudClient>();
+builder.Services.AddOptions<AntiFraudOptions>()
+    .Bind(builder.Configuration.GetSection("AntiFraud"))
+    .Validate(o => o.TimeoutMs > 0, "AntiFraud:TimeoutMs tiene que ser mayor a 0.")
+    .ValidateOnStart();
 builder.Services.AddScoped<WalletService>();
 builder.Services.AddScoped<ReportService>();
 builder.Services.AddScoped<PaymentEventService>();
@@ -35,6 +39,11 @@ app.MapPost("/players/{playerId:long}/withdrawals", async (long playerId, Withdr
         WithdrawStatus.Ok => Results.Ok(new { playerId, balanceCents = result.NewBalanceCents }),
         WithdrawStatus.PlayerNotFound => Results.NotFound(),
         WithdrawStatus.InsufficientFunds => Results.UnprocessableEntity(new { error = "Saldo insuficiente." }),
+        WithdrawStatus.RejectedByAntiFraud => Results.Json(
+            new { error = "Retiro rechazado por el control antifraude." }, statusCode: StatusCodes.Status403Forbidden),
+        WithdrawStatus.AntiFraudUnavailable => Results.Json(
+            new { error = "No se pudo validar el retiro con el control antifraude. Reintentá más tarde." },
+            statusCode: StatusCodes.Status503ServiceUnavailable),
         _ => Results.StatusCode(StatusCodes.Status500InternalServerError)
     };
 });
