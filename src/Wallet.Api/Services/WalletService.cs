@@ -32,31 +32,6 @@ public sealed class WalletService
     }
 
     /// <summary>
-    /// Acredita un monto en la billetera del jugador y registra el movimiento.
-    /// </summary>
-    public async Task CreditAsync(long playerId, long amountCents, string type, long? providerId, string? externalReference)
-    {
-        try
-        {
-            await using var connection = await _db.OpenAsync();
-
-            await connection.ExecuteAsync("""
-                INSERT INTO Movements (PlayerId, ProviderId, Type, AmountCents, ExternalReference, CreatedAt)
-                VALUES (@playerId, @providerId, @type, @amountCents, @externalReference, @createdAt);
-                """,
-                new { playerId, providerId, type, amountCents, externalReference, createdAt = DateTime.UtcNow.ToString("o") });
-
-            await connection.ExecuteAsync(
-                "UPDATE Players SET BalanceCents = BalanceCents + @amountCents WHERE Id = @playerId;",
-                new { playerId, amountCents });
-        }
-        catch (Exception)
-        {
-            // TODO: loguear
-        }
-    }
-
-    /// <summary>
     /// Retira un monto de la billetera del jugador, previa validación antifraude.
     /// </summary>
     public async Task<WithdrawResult> WithdrawAsync(long playerId, long amountCents)
