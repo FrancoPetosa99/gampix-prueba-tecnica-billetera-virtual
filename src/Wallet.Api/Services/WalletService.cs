@@ -73,6 +73,13 @@ public sealed class WalletService
 
         await _antiFraud.CheckWithdrawalAsync(playerId, amountCents);
 
+        // El descuento y el movimiento van en la misma transacción: o quedan los dos, o ninguno
+        // (si algo falla, el await using hace rollback al salir sin CommitAsync). Se abre después
+        // del antifraude para no retener el lock de escritura durante esa llamada externa.
+        // Microsoft.Data.Sqlite abre las Serializable como BEGIN IMMEDIATE: toma el lock al empezar
+        // y los retiros/depósitos concurrentes esperan el busy timeout en lugar de fallar con SQLITE_BUSY.
+        await using var tx = await connection.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+
         // Descuento atómico y condicional: la base resta sobre el saldo vigente (no sobre el que
         // leímos antes) y solo si alcanza. Si otro retiro ya lo consumió, no se actualiza ninguna
         // fila y RETURNING no devuelve nada. Los jugadores no se borran, así que sin fila es
@@ -83,7 +90,7 @@ public sealed class WalletService
             WHERE Id = @playerId AND BalanceCents >= @amountCents
             RETURNING BalanceCents;
             """,
-            new { playerId, amountCents });
+            new { playerId, amountCents }, tx);
 
         if (newBalance is null)
             return new WithdrawResult(WithdrawStatus.InsufficientFunds);
@@ -92,7 +99,9 @@ public sealed class WalletService
             INSERT INTO Movements (PlayerId, ProviderId, Type, AmountCents, ExternalReference, CreatedAt)
             VALUES (@playerId, NULL, 'WITHDRAWAL', @amountCents, NULL, @createdAt);
             """,
-            new { playerId, amountCents, createdAt = DateTime.UtcNow.ToString("o") });
+            new { playerId, amountCents, createdAt = DateTime.UtcNow.ToString("o") }, tx);
+
+        await tx.CommitAsync();
 
         return new WithdrawResult(WithdrawStatus.Ok, newBalance);
     }

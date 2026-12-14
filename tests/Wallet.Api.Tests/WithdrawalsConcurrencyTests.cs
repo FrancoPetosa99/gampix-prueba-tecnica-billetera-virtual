@@ -97,3 +97,42 @@ public sealed class WithdrawalsConcurrencyTests : IClassFixture<WalletApiFactory
             new { playerId });
     }
 }
+
+/// <summary>
+/// El retiro descuenta el saldo e inserta el movimiento: si falla cualquiera de los dos pasos, no
+/// tiene que quedar ninguno. La falla se simula con un trigger que rechaza el INSERT del movimiento.
+/// Clase aparte (con su propia base) para que el trigger no afecte a otros tests.
+/// </summary>
+public sealed class WithdrawalsAtomicityTests : IClassFixture<WalletApiFactory>
+{
+    private readonly WalletApiFactory _api;
+    private readonly HttpClient _client;
+
+    public WithdrawalsAtomicityTests(WalletApiFactory api)
+    {
+        _api = api;
+        _client = api.CreateClient();
+    }
+
+    [Fact]
+    public async Task SiFallaElInsertDelMovimiento_NoSeDescuentaElSaldo()
+    {
+        const long playerId = 1;
+        var balance = await _api.GetBalanceAsync(playerId);
+
+        await using (var db = await _api.OpenDbAsync())
+        {
+            await db.ExecuteAsync("""
+                CREATE TRIGGER FallaInsertRetiro BEFORE INSERT ON Movements
+                WHEN NEW.Type = 'WITHDRAWAL'
+                BEGIN SELECT RAISE(ABORT, 'falla simulada al registrar el movimiento'); END;
+                """);
+        }
+
+        var response = await _client.PostAsJsonAsync($"/players/{playerId}/withdrawals", new { amountCents = 10_000 });
+
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+        Assert.Equal(balance, await _api.GetBalanceAsync(playerId));
+        Assert.Empty(await _api.PlayersWithBalanceMismatchAsync());
+    }
+}
