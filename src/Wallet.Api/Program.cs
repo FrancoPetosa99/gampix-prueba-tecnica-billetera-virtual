@@ -14,9 +14,9 @@ var app = builder.Build();
 
 await app.Services.GetRequiredService<Database>().InitializeAsync();
 
-app.MapGet("/players/{playerId:long}/balance", (long playerId, WalletService wallet) =>
+app.MapGet("/players/{playerId:long}/balance", async (long playerId, WalletService wallet) =>
 {
-    var balance = wallet.GetBalanceAsync(playerId).Result;
+    var balance = await wallet.GetBalanceAsync(playerId);
 
     return balance is null
         ? Results.NotFound()
